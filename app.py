@@ -4465,20 +4465,41 @@ def page_riwayat_id(st):
 # KOREKSI DATA MASTER (mengubah data yang SUDAH tersimpan di Neon)
 # Unit edit = outlet (semua baris master ber-ID_STR_OUTLET sama): nama, kota, segmen, dan (opsional) ID mengikuti kota/segmen.
 # ------------------------------------------------------------------------------
+
 def tabel_outlet_master(m):
-    """Satu baris per ID_STR_OUTLET (untuk dicari & diedit), lengkap dengan jumlah row dan CUST_ID."""
-    kc, ka, kd = deteksi_kolom(m, "cust_id"), deteksi_kolom(m, "alamat"), deteksi_kolom(m, "distributor")
+    """Satu baris per ID_STR_OUTLET untuk pencarian dan koreksi."""
+    kc = deteksi_kolom(m, "cust_id")
+    ka = deteksi_kolom(m, "alamat")
+    kd = deteksi_kolom(m, "distributor")
+
     g = m.groupby("ID_STR_OUTLET", sort=False)
-    agg = {"PNAMLANG_AKHIR": ("PNAMLANG_AKHIR", "first"), "KOTA_BARU": ("KOTA_BARU", "first"),
-           "SEGMENT_BARU": ("SEGMENT_BARU", "first"), "JML_ROW": ("PNAMLANG_AKHIR", "size")}
+
+    agg = {
+        "PNAMLANG_AKHIR": ("PNAMLANG_AKHIR", "first"),
+        "KOTA_BARU": ("KOTA_BARU", "first"),
+        "SEGMENT_BARU": ("SEGMENT_BARU", "first"),
+        "JML_ROW": ("PNAMLANG_AKHIR", "size"),
+    }
+
+    if "PNAMLANG_CLEAN" in m.columns:
+        agg["PNAMLANG_CLEAN"] = ("PNAMLANG_CLEAN", "first")
+
     if ka:
         agg["ALAMAT"] = (ka, "first")
+
     d = g.agg(**agg).reset_index()
+
     for kol, nama in ((kc, "CUST_ID"), (kd, "DISTRIBUTOR")):
         if kol:
-            peta = g[kol].agg(lambda s: ", ".join(pd.unique(s.dropna().astype(str))[:5]))
+            peta = g[kol].agg(
+                lambda s: ", ".join(
+                    pd.unique(s.dropna().astype(str))[:5]
+                )
+            )
             d[nama] = d["ID_STR_OUTLET"].map(peta)
+
     return d
+
 
 
 def simpan_koreksi_master(perubahan, pedoman=None, ganti_id=False):
@@ -4537,98 +4558,357 @@ def simpan_koreksi_master(perubahan, pedoman=None, ganti_id=False):
     return bid, ganti
 
 
+
 def page_koreksi(st):
-    """Menu 2: ubah nama/kota/segmen (dan ID) outlet yang SUDAH tersimpan di master, sesudah salah simpan atau ada perbaikan."""
+    """Pencarian dan koreksi data master."""
     ss = st.session_state
+
     st.subheader("Koreksi Data Master")
-    st.caption("Untuk memperbaiki data yang sudah terlanjur tersimpan di Neon. Cari outlet dengan filter, ubah PNAMLANG_AKHIR / KOTA_BARU / "
-               "SEGMENT_BARU di tabel, lalu simpan. Perubahan berlaku ke semua baris master ber-ID_STR_OUTLET sama dan tercatat di riwayat.")
+    st.caption(
+        "Cari outlet berdasarkan nama, ID, kota, segmen, atau alamat. "
+        "Isi satu atau beberapa kolom sesuai kebutuhan."
+    )
+
     if ss.get("kor_ok"):
         st.success(ss.pop("kor_ok"))
+
     if not db_ready():
         st.info("Master belum ada di database.")
         return
+
     m = master_cached(st)
     ver = ss["master_cache"][0]
+
     kc = ss.get("kor_cache")
     if not kc or kc[0] != ver:
-        with st.spinner("Menyusun daftar outlet..."):
+        with st.spinner("Menyiapkan data master..."):
             ss["kor_cache"] = (ver, tabel_outlet_master(m))
+
     outlet = ss["kor_cache"][1]
-    pedoman = load_pedoman()
-    hasil = filter_excel(st, outlet, "kor")
-    BATAS = 300
-    st.write(f"Hasil filter: **{len(hasil):,}** outlet dari {len(outlet):,}")
-    if len(hasil) == 0:
-        st.info("Tidak ada outlet. Tambahkan kondisi filter (mis. ID_STR_OUTLET, PNAMLANG_AKHIR mengandung ..., CUST_ID).")
+
+    # Reset pencarian
+    def reset_kor():
+        for k in (
+            "kor_nama_cari",
+            "kor_id_cari",
+            "kor_clean_cari",
+            "kor_kota_cari",
+            "kor_segmen_cari",
+            "kor_alamat_cari",
+        ):
+            st.session_state[k] = ""
+
+        st.session_state["kor_cari"] = False
+        st.session_state.pop("kor_ok_cek", None)
+
+    st.button(
+        "Reset Pencarian",
+        key="kor_reset",
+        on_click=reset_kor
+    )
+
+    # Form pencarian
+    with st.form("form_cari_koreksi"):
+        st.markdown("### Cari Data Master")
+
+        nama = st.text_input(
+            "PNAMLANG_AKHIR",
+            key="kor_nama_cari",
+            placeholder="Masukkan nama outlet..."
+        )
+
+        st.markdown("**Filter tambahan (Opsional)**")
+
+        c1, c2 = st.columns(2)
+
+        with c1:
+            id_cari = st.text_input(
+                "ID_STR_OUTLET",
+                key="kor_id_cari",
+                placeholder="Masukkan ID outlet"
+            )
+
+            clean_cari = st.text_input(
+                "PNAMLANG_CLEAN",
+                key="kor_clean_cari",
+                placeholder="Masukkan nama cleansing"
+            )
+
+            kota = st.text_input(
+                "KOTA_BARU",
+                key="kor_kota_cari",
+                placeholder="Masukkan kota"
+            )
+
+        with c2:
+            segmen = st.text_input(
+                "SEGMENT_BARU",
+                key="kor_segmen_cari",
+                placeholder="Masukkan segmen"
+            )
+
+            alamat = st.text_input(
+                "ALAMAT",
+                key="kor_alamat_cari",
+                placeholder="Masukkan alamat"
+            )
+
+        cari = st.form_submit_button(
+            "Cari Data",
+            type="primary",
+            width="stretch"
+        )
+
+    if cari:
+        ss["kor_cari"] = True
+        ss.pop("kor_ok_cek", None)
+
+    if not ss.get("kor_cari"):
+        st.info("Masukkan kata kunci pencarian, lalu tekan Cari Data.")
         return
-    if len(hasil) > BATAS:
-        st.info(f"Tabel edit menampilkan {BATAS} outlet pertama. Persempit filter untuk outlet lainnya, dan simpan dulu sebelum mengganti filter.")
-    t0 = hasil.head(BATAS).copy()
-    for c in ("KOTA_BARU", "SEGMENT_BARU"):
-        t0[c] = t0[c].map(lambda v: v if _t(v) else None).astype(object)
-    t0 = t0.set_index("ID_STR_OUTLET", drop=False)
-    opsi_k = opsi_kota_ped(pedoman, t0["KOTA_BARU"].dropna())
-    cfg = {
-        "PNAMLANG_AKHIR": st.column_config.TextColumn("PNAMLANG_AKHIR (edit)"),
-        "KOTA_BARU": (st.column_config.SelectboxColumn("KOTA_BARU (pilih)", options=opsi_k) if opsi_k
-                      else st.column_config.TextColumn("KOTA_BARU (edit)")),
-        "SEGMENT_BARU": col_segment(st, opsi_segment(t0["SEGMENT_BARU"].dropna())),
-        "JML_ROW": st.column_config.NumberColumn("JML_ROW", format="%d"),
+
+    # Filter otomatis: beberapa kolom menggunakan logika AND.
+    hasil = outlet.copy()
+
+    filter_cari = {
+        "PNAMLANG_AKHIR": nama,
+        "ID_STR_OUTLET": id_cari,
+        "PNAMLANG_CLEAN": clean_cari,
+        "KOTA_BARU": kota,
+        "SEGMENT_BARU": segmen,
+        "ALAMAT": alamat,
     }
-    edit = ["PNAMLANG_AKHIR", "KOTA_BARU", "SEGMENT_BARU"]
-    kunci = int(pd.util.hash_pandas_object(t0["ID_STR_OUTLET"], index=False).sum())
-    ed = st.data_editor(t0, key=f"kor_ed_{ver}_{kunci}", hide_index=True, width="stretch", column_config=cfg,
-                        disabled=[c for c in t0.columns if c not in edit])
-    perubahan, masalah = [], []
+
+    for kolom, nilai in filter_cari.items():
+        if nilai and kolom in hasil.columns:
+            mask = (
+                hasil[kolom]
+                .fillna("")
+                .astype(str)
+                .str.contains(
+                    nilai.strip(),
+                    case=False,
+                    regex=False
+                )
+            )
+            hasil = hasil[mask]
+
+    st.divider()
+    st.write(
+        f"**Hasil pencarian: {len(hasil):,} outlet** "
+        f"dari {len(outlet):,} outlet."
+    )
+
+    if len(hasil) == 0:
+        st.warning("Data outlet tidak ditemukan.")
+        return
+
+    BATAS = 300
+
+    if len(hasil) > BATAS:
+        st.info(
+            f"Menampilkan {BATAS} outlet pertama. "
+            "Tambahkan filter agar hasil lebih spesifik."
+        )
+
+    t0 = hasil.head(BATAS).copy()
+
+    for c in ("KOTA_BARU", "SEGMENT_BARU"):
+        t0[c] = t0[c].map(
+            lambda v: v if _t(v) else None
+        ).astype(object)
+
+    t0 = t0.set_index("ID_STR_OUTLET", drop=False)
+
+    pedoman = load_pedoman()
+
+    opsi_k = opsi_kota_ped(
+        pedoman,
+        t0["KOTA_BARU"].dropna()
+    )
+
+    cfg = {
+        "PNAMLANG_AKHIR": st.column_config.TextColumn(
+            "PNAMLANG_AKHIR (edit)"
+        ),
+        "KOTA_BARU": (
+            st.column_config.SelectboxColumn(
+                "KOTA_BARU (pilih)",
+                options=opsi_k
+            )
+            if opsi_k
+            else st.column_config.TextColumn("KOTA_BARU (edit)")
+        ),
+        "SEGMENT_BARU": col_segment(
+            st,
+            opsi_segment(t0["SEGMENT_BARU"].dropna())
+        ),
+        "JML_ROW": st.column_config.NumberColumn(
+            "JML_ROW",
+            format="%d"
+        ),
+    }
+
+    kolom_edit = [
+        "PNAMLANG_AKHIR",
+        "KOTA_BARU",
+        "SEGMENT_BARU",
+    ]
+
+    kunci = int(
+        pd.util.hash_pandas_object(
+            t0["ID_STR_OUTLET"],
+            index=False
+        ).sum()
+    )
+
+    ed = st.data_editor(
+        t0,
+        key=f"kor_ed_{ver}_{kunci}",
+        hide_index=True,
+        width="stretch",
+        column_config=cfg,
+        disabled=[
+            c for c in t0.columns
+            if c not in kolom_edit
+        ],
+    )
+
+    perubahan = []
+    masalah = []
+
     for id_ in ed.index:
-        a, b = t0.loc[id_], ed.loc[id_]
-        lama = (_t(a["PNAMLANG_AKHIR"]).strip(), _s(a["KOTA_BARU"]), _s(a["SEGMENT_BARU"]))
-        baru = (_t(b["PNAMLANG_AKHIR"]).strip(), _s(b["KOTA_BARU"]), _s(b["SEGMENT_BARU"]))
+        a = t0.loc[id_]
+        b = ed.loc[id_]
+
+        lama = (
+            _t(a["PNAMLANG_AKHIR"]).strip(),
+            _s(a["KOTA_BARU"]),
+            _s(a["SEGMENT_BARU"]),
+        )
+
+        baru = (
+            _t(b["PNAMLANG_AKHIR"]).strip(),
+            _s(b["KOTA_BARU"]),
+            _s(b["SEGMENT_BARU"]),
+        )
+
         if lama == baru:
             continue
+
         if not baru[0]:
-            masalah.append(f"{id_}: nama tidak boleh kosong.")
+            masalah.append(
+                f"{id_}: nama tidak boleh kosong."
+            )
             continue
-        perubahan.append({"id": id_, "nama": baru[0], "kota": baru[1] or None, "segmen": baru[2] or None,
-                          "lama": (_t(a["PNAMLANG_AKHIR"]), _t(a["KOTA_BARU"]), _t(a["SEGMENT_BARU"]))})
+
+        perubahan.append({
+            "id": id_,
+            "nama": baru[0],
+            "kota": baru[1] or None,
+            "segmen": baru[2] or None,
+            "lama": (
+                _t(a["PNAMLANG_AKHIR"]),
+                _t(a["KOTA_BARU"]),
+                _t(a["SEGMENT_BARU"]),
+            ),
+        })
+
     for x in masalah:
         st.error(x)
+
     if not perubahan:
         st.caption("Belum ada perubahan.")
         return
-    ganti_id = st.checkbox("ID_STR_OUTLET ikut diganti bila kota/segmen berubah (kode ID mengikuti kota + segmen baru, nomor urut berikutnya)",
-                           value=False, key="kor_ganti_id", disabled=not pedoman,
-                           help="Mati (bawaan): hanya nama/kota/segmen yang diubah, ID tetap. Aktif: ID dibuat ulang mengikuti kode pedoman "
-                                "dan riwayat ID dicatat. Perlu pedoman ID.")
+
+    ganti_id = st.checkbox(
+        "ID_STR_OUTLET ikut diganti bila kota/segmen berubah",
+        value=False,
+        key="kor_ganti_id",
+        disabled=not pedoman,
+        help=(
+            "Jika aktif, ID dibuat ulang mengikuti kode pedoman "
+            "dan riwayat perubahan ID dicatat."
+        ),
+    )
+
     prev = pd.DataFrame([{
-        "ID_STR_OUTLET": p["id"], "NAMA_LAMA": p["lama"][0], "NAMA_BARU": p["nama"], "KOTA_LAMA": p["lama"][1], "KOTA_BARU": _t(p["kota"]),
-        "SEGMEN_LAMA": p["lama"][2], "SEGMEN_BARU": _t(p["segmen"]),
-        "KODE_ID_BARU": (prefix_id(p["kota"], p["segmen"], pedoman) or "tidak ditemukan di pedoman") if (ganti_id and pedoman) else "",
+        "ID_STR_OUTLET": p["id"],
+        "NAMA_LAMA": p["lama"][0],
+        "NAMA_BARU": p["nama"],
+        "KOTA_LAMA": p["lama"][1],
+        "KOTA_BARU": _t(p["kota"]),
+        "SEGMEN_LAMA": p["lama"][2],
+        "SEGMEN_BARU": _t(p["segmen"]),
+        "KODE_ID_BARU": (
+            prefix_id(p["kota"], p["segmen"], pedoman)
+            or "tidak ditemukan di pedoman"
+        ) if (ganti_id and pedoman) else "",
     } for p in perubahan])
+
     st.write(f"**{len(perubahan)} outlet akan diubah:**")
     st.dataframe(prev, hide_index=True, width="stretch")
+
     if pedoman:
-        tak_dikenal = [p["id"] for p in perubahan if (p["kota"] and _norm_kab(p["kota"]) not in pedoman["wil"])
-                       or (p["segmen"] and _s(p["segmen"]) not in pedoman["seg"])]
+        tak_dikenal = [
+            p["id"] for p in perubahan
+            if (
+                p["kota"]
+                and _norm_kab(p["kota"]) not in pedoman["wil"]
+            )
+            or (
+                p["segmen"]
+                and _s(p["segmen"]) not in pedoman["seg"]
+            )
+        ]
+
         if tak_dikenal:
-            st.warning(f"{len(tak_dikenal)} outlet memakai kota/segmen yang tidak ada di pedoman (ID tidak bisa mengikuti): "
-                       + ", ".join(tak_dikenal[:5]) + (" ..." if len(tak_dikenal) > 5 else ""))
-    ok = st.checkbox("Saya sudah memeriksa perubahan di atas dan siap menyimpannya ke master", key="kor_ok_cek")
-    if st.button("Simpan koreksi ke master", type="primary", disabled=not ok or bool(masalah)):
+            st.warning(
+                f"{len(tak_dikenal)} outlet memakai kota/segmen "
+                "yang tidak ada di pedoman."
+            )
+
+    ok = st.checkbox(
+        "Saya sudah memeriksa perubahan dan siap menyimpannya.",
+        key="kor_ok_cek"
+    )
+
+    if st.button(
+        "Simpan Koreksi ke Master",
+        type="primary",
+        disabled=not ok or bool(masalah)
+    ):
         try:
-            with st.spinner("Menyimpan..."):
-                bid, ganti = simpan_koreksi_master(perubahan, pedoman, ganti_id)
+            with st.spinner("Menyimpan koreksi..."):
+                bid, ganti = simpan_koreksi_master(
+                    perubahan,
+                    pedoman,
+                    ganti_id
+                )
+
         except Exception as e:
             st.error(f"Gagal menyimpan: {e}")
             return
+
         ss.pop("kor_cache", None)
         ss.pop("kor_ok_cek", None)
-        ss["kor_ok"] = (f"Koreksi tersimpan (riwayat #{bid}): {len(perubahan)} outlet diubah"
-                        + (f", {len(ganti)} ID berganti (lihat Riwayat & Unduh > Riwayat ganti ID)" if ganti else "") + ".")
+        ss["kor_ok"] = (
+            f"Koreksi tersimpan (riwayat #{bid}): "
+            f"{len(perubahan)} outlet diubah"
+            + (
+                f", {len(ganti)} ID berganti."
+                if ganti else "."
+            )
+        )
+
         if ss.get("tahap") and not ss.get("saved"):
-            ss["kor_ok"] += " Master berubah: bila ada pekerjaan Update Data Baru yang belum disimpan, jalankan ulang cleansing sebelum menyimpan."
+            ss["kor_ok"] += (
+                " Master berubah: bila ada pekerjaan Update Data Baru "
+                "yang belum disimpan, jalankan ulang cleansing."
+            )
+
         st.rerun()
+
 
 
 def main():
