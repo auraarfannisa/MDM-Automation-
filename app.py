@@ -3020,6 +3020,28 @@ def load_batch_it(batch_id):
     return d, d, False
 
 
+def load_gabungan_it(batch_ids):
+    """Gabungan data beberapa proses: (data mst_cust, data mst_cust_dist, daftar id proses yang datanya tidak lengkap).
+    Proses terbaru diutamakan bila outlet yang sama muncul lebih dari sekali; ID yang sudah diganti sesudah suatu
+    proses (tercatat di riwayat_id) diperbarui ke ID terbaru."""
+    ganti = pd.DataFrame()
+    if inspect(engine()).has_table("riwayat_id"):
+        ganti = pd.read_sql(text("SELECT batch_id, id_lama, id_baru FROM riwayat_id ORDER BY batch_id, id"), engine())
+    cust, dist, tak_lengkap = [], [], []
+    for b in sorted(batch_ids, reverse=True):
+        c, d, lengkap = load_batch_it(b)
+        if not lengkap:
+            tak_lengkap.append(b)
+        if len(ganti):
+            for _, g in ganti[ganti["batch_id"] > b].groupby("batch_id"):
+                peta = dict(zip(g["id_lama"], g["id_baru"]))
+                for x in (c, d):
+                    x["ID_STR_OUTLET"] = x["ID_STR_OUTLET"].map(lambda v: peta.get(v, v))
+        cust.append(c)
+        dist.append(d)
+    return pd.concat(cust, ignore_index=True), pd.concat(dist, ignore_index=True), tak_lengkap
+
+
 def simpan_referensi(tabel, df):
     with engine().begin() as c:
         df.to_sql(tabel, c, if_exists="replace", index=False, method="multi", chunksize=1000)
@@ -3226,8 +3248,6 @@ def _jalankan(st, keputusan, pertahankan=False):
         st.session_state["draft_master"] = {}
         st.session_state["master_nama_override"] = {}
     st.session_state.pop("xlsx", None)
-    if not pertahankan:
-        st.session_state.pop("saved_bid", None)
 
 
 def buang_header_ganda_dan_kosong(d):
@@ -4161,20 +4181,6 @@ def tampil_hasil_update(st):
     if tab == "cust":
         ui_tab_cust(st, res, rv, _opsi_kota)
 
-    st.markdown("#### File untuk IT (data yang baru diproses)")
-    bid_ = st.session_state.get("saved_bid")
-    if st.session_state.get("saved") and bid_:
-        tombol_file_it(st, "it_batch_ini", bid_, lambda: load_batch_it(bid_)[:2])
-    elif n_noid:
-        st.info("File bisa disiapkan setelah semua baris punya ID_STR_OUTLET.")
-    else:
-        if blok or len(cm):
-            st.caption("Draft: masih ada baris yang belum diputuskan, dan nomor ID bisa berubah sampai hasil disimpan.")
-        else:
-            st.caption("Draft: nomor ID bersifat final setelah disimpan ke master.")
-        tombol_file_it(st, "it_batch_draft", (st.session_state.get("hash"), st.session_state.get("rv_ver")),
-                       lambda: baris_batch(selesaikan(res, rv)["master"], cache_db(st)["master"]), " (draft)")
-
     if st.session_state.get("saved"):
         st.success("Sudah tersimpan ke master di database.")
     else:
@@ -4200,7 +4206,7 @@ def tampil_hasil_update(st):
             else:
                 with st.spinner("Menyimpan..."):
                     fin = selesaikan(res, rv)
-                    st.session_state["saved_bid"] = simpan_update(
+                    simpan_update(
                         fin["master"], cache_db(st)["master"], fin["log"], st.session_state["nama_file"], st.session_state["hash"],
                         "; ".join(f"{k}: {v}" for k, v in fin["stats"].items()),
                         st.session_state.get("batch_week") or minggu_default(),
@@ -4584,6 +4590,42 @@ BAGIAN_RIWAYAT = ["Riwayat penyimpanan", "Riwayat perubahan per outlet", "Riwaya
                   "Unduh master", "Unduh outlet ber-ID baru", "Unduh file untuk IT"]
 
 
+PILIHAN_IT = ["Data cleansing terakhir", "Keseluruhan master", "Pilih dari riwayat"]
+
+
+def page_file_it(st):
+    """Unduh file format IT: proses terakhir, seluruh master, atau proses mana saja yang dipilih."""
+    st.caption("Excel berisi sheet mst_cust, mst_cust_dist, REVIEW, dan RINGKASAN. "
+               "Data cleansing baru muncul di sini setelah disimpan ke master.")
+    cakupan = st.radio("Data yang diambil", PILIHAN_IT, horizontal=True, key="it_cakupan")
+    if cakupan == "Keseluruhan master":
+        def _semua():
+            d = siapkan_data_it(master_cached(st))
+            return d, d
+        tombol_file_it(st, "it_file", ("semua", master_info()), _semua)
+        return
+    bt = daftar_batch_update()
+    if bt.empty:
+        st.info("Belum ada data cleansing yang tersimpan.")
+        return
+    info = {int(r.id): f"Update #{r.id} - {r.waktu[:16]} - {r.nama_file}" for r in bt.itertuples()}
+    if cakupan == "Data cleansing terakhir":
+        pilih = [next(iter(info))]
+        st.write(info[pilih[0]])
+    else:
+        semua = st.checkbox("Pilih semua riwayat", key="it_semua_riwayat")
+        pilih = list(info) if semua else st.multiselect(
+            "Pilih satu atau beberapa proses (terbaru di atas)", list(info), format_func=info.get, key="it_pilih")
+        if not pilih:
+            st.info("Pilih minimal satu proses.")
+            return
+    data_cust, data_dist, tak_lengkap = load_gabungan_it(pilih)
+    if tak_lengkap:
+        st.info("Untuk " + ", ".join(f"Update #{b}" for b in tak_lengkap) + " (disimpan sebelum fitur ini ada) hanya baris "
+                "baru yang disertakan, tanpa outlet lama yang nama atau ID-nya diubah.")
+    tombol_file_it(st, "it_file", (tuple(pilih), master_info()), lambda: (data_cust, data_dist))
+
+
 def page_riwayat(st, bagian=None):
     """Menu 3: semua riwayat dan unduhan, dipecah per jenis. Bagian dipilih dari sidebar (di bawah menu 'Riwayat & Unduh');
     hanya bagian yang dipilih yang dijalankan (lebih cepat)."""
@@ -4621,26 +4663,7 @@ def page_riwayat(st, bagian=None):
         tampil_filter_export(st, rapatkan(master_cached(st)), "mst", "MASTER")
 
     elif bagian == "Unduh file untuk IT":
-        st.caption("Excel berisi sheet mst_cust, mst_cust_dist, REVIEW, dan RINGKASAN.")
-        cakupan = st.radio("Data yang diambil", ["Keseluruhan master", "Data dari satu proses cleansing"],
-                           horizontal=True, key="it_cakupan")
-        if cakupan == "Keseluruhan master":
-            def _semua():
-                d = siapkan_data_it(master_cached(st))
-                return d, d
-            tombol_file_it(st, "it_semua", master_info(), _semua)
-        else:
-            bt = daftar_batch_update()
-            if bt.empty:
-                st.caption("Belum ada update yang tersimpan.")
-            else:
-                info = {r.id: f"Update #{r.id} - {r.waktu[:16]} - {r.nama_file}" for r in bt.itertuples()}
-                pilih = st.selectbox("Pilih proses (terbaru di atas)", list(info), format_func=info.get, key="it_batch_pilih")
-                data_cust, data_dist, lengkap = load_batch_it(pilih)
-                if not lengkap:
-                    st.info("Proses ini disimpan sebelum fitur file IT ada: hanya baris baru yang disertakan, "
-                            "tanpa outlet lama yang nama atau ID-nya diubah.")
-                tombol_file_it(st, "it_riwayat", pilih, lambda: (data_cust, data_dist))
+        page_file_it(st)
 
     else:   # Unduh outlet ber-ID baru
         bt = daftar_batch_update()
