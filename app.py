@@ -2414,6 +2414,7 @@ def simpan_update(df_final, df_asli, df_log, nama_file, hash_file, ringkasan, ba
                            {"b": batch_week, "n": nama_file, "h": hash_file,
                             "r": f"{ringkasan}; baris master diubah: {len(ubah)}; baris ditambah: {len(out)}"}).scalar()
         _log_ke_tabel(conn, bid, df_log)
+        simpan_batch_it(conn, bid, *baris_batch(df_final, df_asli))
         if df_idchg is not None and len(df_idchg):
             conn.execute(text(
                 "INSERT INTO riwayat_id (batch_id, id_lama, id_baru, pnamlang_lama, pnamlang_baru, kota_lama, kota_baru, "
@@ -2790,6 +2791,291 @@ def master_cached(st):
 
 
 # ==============================================================================
+# FILE UNTUK IT (format "Data ke IT"): sheet mst_cust, mst_cust_dist, REVIEW, RINGKASAN
+# Sumber: master keseluruhan, atau hanya data dari satu proses cleansing (batch).
+# Referensi KOCAB AAM dan METD disimpan di database (Update Data Baru > Data pendukung).
+# ==============================================================================
+KOLOM_IT = ["DISTRIBUTOR", "KOCAB", "NACABDIST", "CABANG_DIST", "CUST_ID", "ID_STR_OUTLET", "PNAMLANG_AKHIR", "ALAMAT",
+            "KOTA_BARU", "SEGMENT", "SEGMENT_BARU"]
+KOLOM_DIST_IT = ["DISTRIBUTOR", "STR_CUST_ID", "KOCAB", "CUST_ID", "id_outlet_cabang"]
+KOLOM_REVIEW_IT = KOLOM_DIST_IT + ["KOCAB_ASLI", "CUST_ID_ASLI", "NACABDIST", "CABANG_DIST", "ALASAN_REVIEW"]
+LEBAR_IT = {
+    "mst_cust": [13, 45, 55, 11, 36],
+    "mst_cust_dist": [16, 14, 10, 14, 20],
+    "REVIEW": [16, 14, 10, 14, 20, 18, 15, 20, 20, 42],
+    "RINGKASAN": [26, 12],
+}
+
+
+def norm_it(v):
+    """Kode yang konsisten untuk pencocokan: huruf besar, tanpa '.0', NAN/NONE/NULL dianggap kosong."""
+    if v is None or pd.isna(v):
+        return ""
+    v = str(v).strip().upper()
+    if v in ("NAN", "NONE", "NULL"):
+        return ""
+    return re.sub(r"\.0$", "", v)
+
+
+def ambil_cust_id(v):
+    """Bagian setelah tanda hubung pertama: 3324-238893 -> 238893."""
+    v = norm_it(v)
+    return v.split("-", 1)[1].strip() if "-" in v else v
+
+
+def siapkan_data_it(df):
+    """Samakan nama kolom master ke KOLOM_IT (kolom yang tidak ada diisi kosong)."""
+    peta = {re.sub(r"[^A-Z0-9]", "", str(c).upper()): c for c in df.columns}
+    jenis = {"CUST_ID": "cust_id", "DISTRIBUTOR": "distributor", "ALAMAT": "alamat"}
+    out = pd.DataFrame(index=df.index)
+    for k in KOLOM_IT:
+        asal = peta.get(re.sub(r"[^A-Z0-9]", "", k))
+        if asal is None and k in jenis:
+            asal = deteksi_kolom(df, jenis[k])
+        out[k] = df[asal].map(_str_val).astype(object) if asal is not None else None
+    return out.reset_index(drop=True)
+
+
+def indeks_aam(aam):
+    idx = {}
+    if aam is not None:
+        for r in aam.to_dict("records"):
+            if norm_it(r.get("KOCAB")) and norm_it(r.get("NACAB")):
+                idx.setdefault(norm_it(r["KOCAB"]), []).append(r)
+    return idx
+
+
+def indeks_metd(metd):
+    idx = {}
+    if metd is not None:
+        for r in metd.to_dict("records"):
+            cabang = norm_it(r.get("Kode Cabang Peha"))
+            if not cabang:
+                continue
+            for k in (norm_it(r.get("Kode Outlet")), norm_it(r.get("Nomor Cek Outlet"))):
+                if k:
+                    idx.setdefault(k, set()).add(cabang)
+    return idx
+
+
+def mapping_aam(row, idx):
+    """KOCAB AAM -> NACAB. Bila kandidat lebih dari satu, dipersempit dengan NACABDIST / CABANG_DIST."""
+    kode = norm_it(row.get("KOCAB"))
+    if not kode:
+        return "", "KOCAB kosong"
+    if not idx:
+        return "", "Referensi AAM belum diunggah"
+    kandidat = idx.get(kode, [])
+    if not kandidat:
+        return "", "KOCAB tidak ditemukan di referensi AAM"
+    if len(kandidat) == 1:
+        return norm_it(kandidat[0]["NACAB"]), "OK"
+    nd, cd = norm_it(row.get("NACABDIST")), norm_it(row.get("CABANG_DIST"))
+    hasil = {norm_it(r["NACAB"]) for r in kandidat
+             if (nd and nd == norm_it(r.get("NACABDIST"))) or (cd and cd == norm_it(r.get("CABANG_DIST")))}
+    if len(hasil) == 1:
+        return next(iter(hasil)), "OK"
+    return "", "Mapping AAM ambigu" if hasil else "Mapping AAM perlu dicek"
+
+
+def mapping_metd(cust_asli, cust_bersih, idx):
+    if not idx:
+        return "", "Referensi METD belum diunggah"
+    kandidat = set()
+    for k in (cust_asli, cust_bersih):
+        if k:
+            kandidat |= idx.get(k, set())
+    if len(kandidat) == 1:
+        return next(iter(kandidat)), "OK"
+    if kandidat:
+        return "", "Mapping METD ambigu"
+    return "", "CUST_ID tidak ditemukan di referensi METD"
+
+
+def buat_mst_cust(data):
+    """Satu baris per ID_STR_OUTLET (baris pertama). `data` = hasil siapkan_data_it."""
+    seg = data["SEGMENT_BARU"].where(data["SEGMENT_BARU"].map(norm_it) != "", data["SEGMENT"])
+    d = pd.DataFrame({
+        "STR_CUST_ID": data["ID_STR_OUTLET"].map(norm_it), "STR_PNAMLANG": data["PNAMLANG_AKHIR"], "ALAMAT": data["ALAMAT"],
+        "SEGMENT": seg, "KAB/KOTA (DAERAH TK II)": data["KOTA_BARU"],
+    })
+    return d[d["STR_CUST_ID"] != ""].drop_duplicates("STR_CUST_ID").reset_index(drop=True)
+
+
+def buat_mst_cust_dist(data, aam, metd):
+    """Kembalikan (mst_cust_dist tanpa duplikat id_outlet_cabang, review)."""
+    idx_a, idx_m = indeks_aam(aam), indeks_metd(metd)
+    hasil, review = [], []
+    for row in data.to_dict("records"):
+        dist, sid = norm_it(row["DISTRIBUTOR"]), norm_it(row["ID_STR_OUTLET"])
+        cust_asli, kocab_asli = norm_it(row["CUST_ID"]), norm_it(row["KOCAB"])
+        cust = ambil_cust_id(cust_asli)
+        kocab, status = "", "OK"
+        if not sid:
+            status = "ID_STR_OUTLET kosong"
+        elif not cust:
+            status = "CUST_ID kosong"
+        elif dist == "AAM":
+            kocab, status = mapping_aam(row, idx_a)
+        elif dist == "METD":
+            kocab, status = mapping_metd(cust_asli, cust, idx_m)
+        else:   # KFTD, NUSINDO, dan distributor lain memakai KOCAB apa adanya
+            kocab = kocab_asli
+            if not kocab:
+                status = "KOCAB kosong"
+        rec = {"DISTRIBUTOR": dist, "STR_CUST_ID": sid, "KOCAB": kocab, "CUST_ID": cust,
+               "id_outlet_cabang": f"{cust}-{kocab}" if cust and kocab else ""}
+        hasil.append(rec)
+        if status != "OK":
+            review.append({**rec, "KOCAB_ASLI": kocab_asli, "CUST_ID_ASLI": cust_asli,
+                           "NACABDIST": norm_it(row["NACABDIST"]), "CABANG_DIST": norm_it(row["CABANG_DIST"]),
+                           "ALASAN_REVIEW": status})
+    dist_df = pd.DataFrame(hasil, columns=KOLOM_DIST_IT)
+    ganda = (dist_df["id_outlet_cabang"] != "") & dist_df["id_outlet_cabang"].duplicated()
+    return dist_df[~ganda].reset_index(drop=True), pd.DataFrame(review, columns=KOLOM_REVIEW_IT)
+
+
+def susun_file_it(data_cust, data_dist, aam, metd):
+    """4 sheet format IT. Kedua argumen data = hasil siapkan_data_it (boleh data yang sama)."""
+    mst_cust = buat_mst_cust(data_cust)
+    dist, review = buat_mst_cust_dist(data_dist, aam, metd)
+    ringkasan = pd.DataFrame([
+        ["Total baris CSV", len(data_dist)],
+        ["Total STR_CUST_ID unik", data_dist["ID_STR_OUTLET"].map(norm_it).replace("", pd.NA).nunique()],
+        ["Total mst_cust", len(mst_cust)],
+        ["Total mst_cust_dist", len(dist)],
+        ["Total review", len(review)],
+    ] + [[f"Total {n}", int((dist["DISTRIBUTOR"] == n).sum())] for n in ("AAM", "KFTD", "NUSINDO", "METD")],
+        columns=["KETERANGAN", "JUMLAH"])
+    return {"mst_cust": mst_cust, "mst_cust_dist": dist, "REVIEW": review, "RINGKASAN": ringkasan}
+
+
+def file_it_bytes(sheets):
+    """Excel dengan tampilan sama seperti contoh: judul tebal, rata tengah, bergaris; lebar kolom diatur."""
+    buf = io.BytesIO()
+    mesin = _engine()
+    opsi = {"options": {"strings_to_formulas": False, "strings_to_urls": False}} if mesin == "xlsxwriter" else {}
+    with pd.ExcelWriter(buf, engine=mesin, engine_kwargs=opsi) as xw:
+        for nama, d in sheets.items():
+            d.to_excel(xw, sheet_name=nama, index=False)
+            ws = xw.sheets[nama]
+            if mesin == "xlsxwriter":
+                judul = xw.book.add_format({"bold": True, "align": "center", "valign": "top", "border": 1})
+                for i, (kol, lebar) in enumerate(zip(d.columns, LEBAR_IT[nama])):
+                    ws.write(0, i, kol, judul)
+                    ws.set_column(i, i, lebar)
+            else:
+                from openpyxl.styles import Alignment, Border, Font, Side
+                from openpyxl.utils import get_column_letter
+                garis = Side(style="thin")
+                for i, lebar in enumerate(LEBAR_IT[nama][:len(d.columns)], 1):
+                    sel = ws.cell(1, i)
+                    sel.font = Font(bold=True)
+                    sel.alignment = Alignment(horizontal="center", vertical="top")
+                    sel.border = Border(left=garis, right=garis, top=garis, bottom=garis)
+                    ws.column_dimensions[get_column_letter(i)].width = lebar
+    return buf.getvalue()
+
+
+def nama_file_it(akhiran=""):
+    bulan = "jan feb mar apr mei jun jul agu sep okt nov des".split()
+    w = now_wib()
+    return f"Data ke IT {w.day} {bulan[w.month - 1]}{akhiran}.xlsx"
+
+
+def baris_batch(df_final, df_asli):
+    """Data milik satu proses cleansing: (baris untuk mst_cust, baris untuk mst_cust_dist).
+    mst_cust      : outlet yang mendapat baris baru, berganti ID, atau berubah nama/kota/segmen.
+    mst_cust_dist : baris baru (ID baru + gabung row) dan semua baris outlet yang ID-nya berganti."""
+    n = len(df_asli)
+    lama, baru = df_final.iloc[:n], df_final.iloc[n:]
+    beda = lambda k: lama[k].map(_t).values != df_asli[k].map(_t).values
+    ganti = beda("ID_STR_OUTLET")
+    ubah = ganti | beda("PNAMLANG_AKHIR") | beda("KOTA_BARU") | beda("SEGMENT_BARU")
+    ids = set(baru["ID_STR_OUTLET"].dropna().astype(str)) | set(lama.loc[ubah, "ID_STR_OUTLET"].dropna().astype(str))
+    wakil = df_final[df_final["ID_STR_OUTLET"].astype(str).isin(ids)].drop_duplicates("ID_STR_OUTLET")
+    return siapkan_data_it(wakil), siapkan_data_it(pd.concat([lama[ganti], baru]))
+
+
+def simpan_batch_it(conn, batch_id, data_cust, data_dist):
+    """Potret data batch, supaya file IT per batch tetap bisa ditarik walau master berubah kemudian."""
+    d = pd.concat([data_cust.assign(jenis="cust"), data_dist.assign(jenis="dist")], ignore_index=True)
+    if len(d):
+        d.assign(batch_id=int(batch_id)).to_sql("it_batch", conn, if_exists="append", index=False, method="multi", chunksize=500)
+
+
+def load_batch_it(batch_id):
+    """(data mst_cust, data mst_cust_dist, lengkap). lengkap=False: batch disimpan sebelum fitur ini ada,
+    sehingga hanya baris baru yang bisa dikenali (dari waktu simpan)."""
+    if inspect(engine()).has_table("it_batch"):
+        d = pd.read_sql(text("SELECT * FROM it_batch WHERE batch_id = :b"), engine(), params={"b": int(batch_id)})
+        if len(d):
+            return (d[d["jenis"] == "cust"][KOLOM_IT].reset_index(drop=True),
+                    d[d["jenis"] == "dist"][KOLOM_IT].reset_index(drop=True), True)
+    d = pd.read_sql(text(
+        f"SELECT m.* FROM {TABLE_MASTER} m JOIN riwayat_batch r ON r.id = :b AND m.batch_week = r.batch_week "
+        "AND m.created_at BETWEEN r.waktu - interval '10 minutes' AND r.waktu + interval '1 minute'"),
+        engine(), params={"b": int(batch_id)})
+    d = siapkan_data_it(d)
+    return d, d, False
+
+
+def simpan_referensi(tabel, df):
+    with engine().begin() as c:
+        df.to_sql(tabel, c, if_exists="replace", index=False, method="multi", chunksize=1000)
+
+
+def load_referensi(tabel):
+    if not inspect(engine()).has_table(tabel):
+        return None
+    return pd.read_sql(text(f"SELECT * FROM {tabel}"), engine())
+
+
+REFERENSI_IT = (
+    ("ref_aam", "Master Nacab AAM", ["KOCAB", "NACAB"], ["NACABDIST", "CABANG_DIST"]),
+    ("ref_metd", "Master kocab METD", ["Kode Outlet", "Nomor Cek Outlet", "Kode Cabang Peha"], []),
+)
+
+
+def page_referensi_it(st):
+    st.markdown("#### Referensi KOCAB untuk file IT")
+    for tabel, judul, wajib, tambahan in REFERENSI_IT:
+        ada = load_referensi(tabel)
+        st.markdown(f"**{judul}**: " + (f"tersimpan {len(ada):,} baris." if ada is not None else "belum diunggah."))
+        f = st.file_uploader(f"File {judul} (.xlsx)", type=["xlsx"], key=f"up_{tabel}")
+        if not f:
+            continue
+        d = pd.read_excel(f, dtype=str)
+        d.columns = [str(c).strip() for c in d.columns]
+        kurang = [c for c in wajib if c not in d.columns]
+        if kurang:
+            st.error(f"Kolom tidak ditemukan: {', '.join(kurang)}. Kolom yang ada: {list(d.columns)}")
+            continue
+        d = d[wajib + [c for c in tambahan if c in d.columns]].dropna(how="all")
+        if st.button(f"Simpan {judul} ({len(d):,} baris)", key=f"simpan_{tabel}"):
+            simpan_referensi(tabel, d)
+            st.success("Tersimpan.")
+
+
+def tombol_file_it(st, key, sig, ambil, akhiran=""):
+    """Tombol 'Siapkan' lalu 'Unduh'. ambil() -> (data mst_cust, data mst_cust_dist). File disusun ulang bila `sig` berubah."""
+    aam, metd = load_referensi("ref_aam"), load_referensi("ref_metd")
+    belum = [n for n, d in (("AAM", aam), ("METD", metd)) if d is None]
+    if belum:
+        st.warning(f"Referensi {' dan '.join(belum)} belum diunggah (Update Data Baru > Data pendukung > Referensi KOCAB). "
+                   "Baris distributor tersebut akan masuk sheet REVIEW tanpa KOCAB.")
+    sig = (sig, tuple(belum))
+    if st.button("Siapkan file untuk IT", key=f"{key}_siap"):
+        with st.spinner("Menyusun file..."):
+            sheets = susun_file_it(*ambil(), aam, metd)
+            st.session_state[key] = (sig, nama_file_it(akhiran), file_it_bytes(sheets), sheets["RINGKASAN"])
+    siap = st.session_state.get(key)
+    if siap and siap[0] == sig:
+        st.dataframe(siap[3], hide_index=True)
+        st.download_button(f"Unduh {siap[1]}", siap[2], file_name=siap[1], mime=XLSX_MIME, key=f"{key}_dl")
+
+
+# ==============================================================================
 # UI STREAMLIT
 # Bagian tampilan. Urutan fungsi: tampil_beranda -> page_update (Tahap 1 & 2) -> page_pedoman, page_wilayah,
 # page_inisialisasi (data pendukung) -> page_riwayat (riwayat & unduhan) -> main (menu).
@@ -2940,6 +3226,8 @@ def _jalankan(st, keputusan, pertahankan=False):
         st.session_state["draft_master"] = {}
         st.session_state["master_nama_override"] = {}
     st.session_state.pop("xlsx", None)
+    if not pertahankan:
+        st.session_state.pop("saved_bid", None)
 
 
 def buang_header_ganda_dan_kosong(d):
@@ -3368,12 +3656,14 @@ def tampil_beranda(st):
             "4. **Simpan** ke master. Hasilnya bisa dilihat di menu *Riwayat & Unduh*.")
     with st.expander("Data pendukung (jarang diubah)"):
         st.caption("Dibuka hanya bila Anda perlu menyiapkan atau mengubah data acuan.")
-        pilih = st.radio("Pilih salah satu", ["Pedoman penamaan ID", "Daftar wilayah", "Master awal (isi pertama kali)"],
+        pilih = st.radio("Pilih salah satu", ["Pedoman penamaan ID", "Daftar wilayah", "Referensi KOCAB (file IT)", "Master awal (isi pertama kali)"],
                          index=None, horizontal=True, key="pendukung_pilih")
         if pilih == "Pedoman penamaan ID":
             page_pedoman(st)
         elif pilih == "Daftar wilayah":
             page_wilayah(st)
+        elif pilih == "Referensi KOCAB (file IT)":
+            page_referensi_it(st)
         elif pilih == "Master awal (isi pertama kali)":
             page_inisialisasi(st)
 
@@ -3871,6 +4161,20 @@ def tampil_hasil_update(st):
     if tab == "cust":
         ui_tab_cust(st, res, rv, _opsi_kota)
 
+    st.markdown("#### File untuk IT (data yang baru diproses)")
+    bid_ = st.session_state.get("saved_bid")
+    if st.session_state.get("saved") and bid_:
+        tombol_file_it(st, "it_batch_ini", bid_, lambda: load_batch_it(bid_)[:2])
+    elif n_noid:
+        st.info("File bisa disiapkan setelah semua baris punya ID_STR_OUTLET.")
+    else:
+        if blok or len(cm):
+            st.caption("Draft: masih ada baris yang belum diputuskan, dan nomor ID bisa berubah sampai hasil disimpan.")
+        else:
+            st.caption("Draft: nomor ID bersifat final setelah disimpan ke master.")
+        tombol_file_it(st, "it_batch_draft", (st.session_state.get("hash"), st.session_state.get("rv_ver")),
+                       lambda: baris_batch(selesaikan(res, rv)["master"], cache_db(st)["master"]), " (draft)")
+
     if st.session_state.get("saved"):
         st.success("Sudah tersimpan ke master di database.")
     else:
@@ -3896,7 +4200,7 @@ def tampil_hasil_update(st):
             else:
                 with st.spinner("Menyimpan..."):
                     fin = selesaikan(res, rv)
-                    simpan_update(
+                    st.session_state["saved_bid"] = simpan_update(
                         fin["master"], cache_db(st)["master"], fin["log"], st.session_state["nama_file"], st.session_state["hash"],
                         "; ".join(f"{k}: {v}" for k, v in fin["stats"].items()),
                         st.session_state.get("batch_week") or minggu_default(),
@@ -4277,7 +4581,7 @@ def load_koreksi_kota(limit=3000):
 
 
 BAGIAN_RIWAYAT = ["Riwayat penyimpanan", "Riwayat perubahan per outlet", "Riwayat ganti ID", "Riwayat koreksi kota",
-                  "Unduh master", "Unduh outlet ber-ID baru"]
+                  "Unduh master", "Unduh outlet ber-ID baru", "Unduh file untuk IT"]
 
 
 def page_riwayat(st, bagian=None):
@@ -4315,6 +4619,28 @@ def page_riwayat(st, bagian=None):
         st.caption("Tambahkan kondisi filter per kolom (daftar nilai, mengandung, kosong, angka, dan seterusnya), "
                    "lalu siapkan file dari hasil filternya.")
         tampil_filter_export(st, rapatkan(master_cached(st)), "mst", "MASTER")
+
+    elif bagian == "Unduh file untuk IT":
+        st.caption("Excel berisi sheet mst_cust, mst_cust_dist, REVIEW, dan RINGKASAN.")
+        cakupan = st.radio("Data yang diambil", ["Keseluruhan master", "Data dari satu proses cleansing"],
+                           horizontal=True, key="it_cakupan")
+        if cakupan == "Keseluruhan master":
+            def _semua():
+                d = siapkan_data_it(master_cached(st))
+                return d, d
+            tombol_file_it(st, "it_semua", master_info(), _semua)
+        else:
+            bt = daftar_batch_update()
+            if bt.empty:
+                st.caption("Belum ada update yang tersimpan.")
+            else:
+                info = {r.id: f"Update #{r.id} - {r.waktu[:16]} - {r.nama_file}" for r in bt.itertuples()}
+                pilih = st.selectbox("Pilih proses (terbaru di atas)", list(info), format_func=info.get, key="it_batch_pilih")
+                data_cust, data_dist, lengkap = load_batch_it(pilih)
+                if not lengkap:
+                    st.info("Proses ini disimpan sebelum fitur file IT ada: hanya baris baru yang disertakan, "
+                            "tanpa outlet lama yang nama atau ID-nya diubah.")
+                tombol_file_it(st, "it_riwayat", pilih, lambda: (data_cust, data_dist))
 
     else:   # Unduh outlet ber-ID baru
         bt = daftar_batch_update()
