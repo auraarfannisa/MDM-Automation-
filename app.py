@@ -3789,13 +3789,13 @@ def _input_manual(st, last):
     ss = st.session_state
     kolom, kol = kolom_input_manual(master_columns())
     ver = ss.setdefault("manual_ver", 0)
-    st.caption("Satu baris = satu outlet. Wajib: **PNAMLANG**, **KOTA**, dan **ALAMAT**. Isi juga DISTRIBUTOR dan CUST_ID "
+    st.caption("Satu baris = satu outlet. Wajib: **PNAMLANG**, **ALAMAT**, **KOTA**, dan **SEGMENT**. Isi juga DISTRIBUTOR dan CUST_ID "
                "agar outlet bisa dicocokkan dengan master. Tambah baris lewat baris kosong / tombol **+** di tabel.")
     cfg = {c: st.column_config.TextColumn(c) for c in kolom}
     cfg["PNAMLANG"] = st.column_config.TextColumn("PNAMLANG (nama outlet) *", width="medium")
     cfg["KOTA"] = st.column_config.TextColumn("KOTA *")
     cfg[kol["alamat"]] = st.column_config.TextColumn(f"{kol['alamat']} *", width="large")
-    cfg["SEGMENT"] = st.column_config.SelectboxColumn("SEGMENT", options=SEGMENT_OPSI)
+    cfg["SEGMENT"] = st.column_config.SelectboxColumn("SEGMENT *", options=SEGMENT_OPSI)
     kosong = pd.DataFrame({c: pd.Series([None], dtype=object) for c in kolom})
     # form: mengetik di tabel tidak memuat ulang halaman, dan sel terakhir ikut terbaca saat tombol ditekan
     with st.form("form_manual", border=False):
@@ -3813,7 +3813,7 @@ def _input_manual(st, last):
     if not len(d):
         st.error("Tabel masih kosong. Isi minimal satu outlet.")
         return
-    wajib = ("PNAMLANG", "KOTA", kol["alamat"])
+    wajib = ("PNAMLANG", kol["alamat"], "KOTA", "SEGMENT")
     kurang = [f"baris {i + 1}: {', '.join(k for k in wajib if pd.isna(d.at[i, k]))}"
               for i in d.index if any(pd.isna(d.at[i, k]) for k in wajib)]
     if kurang:
