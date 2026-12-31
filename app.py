@@ -3211,7 +3211,9 @@ def _jalankan(st, keputusan, pertahankan=False):
     a = st.session_state["run_args"]
     c = cache_db(st)
     wil, pedoman, known = c["wil"], c["pedoman"], c["known"]
-    res = run_mdm(c["master"], st.session_state["sh_baru"], wil, a["timpa"], a["fallback"],
+    bersih = a.get("df_bersih")   # isi data diambil dari hasil tahap 1; sheet hanya dipakai untuk validasi nama & kolom
+    sheets = {a["sheet_baru"]: bersih.head(1)} if bersih is not None else st.session_state["sh_baru"]
+    res = run_mdm(c["master"], sheets, wil, a["timpa"], a["fallback"],
                   a["sheet_baru"], a["sheet_match"], a["cust_cfg"], keputusan, pedoman=pedoman,
                   kota_override=st.session_state.get("kota_override", {}), nama_override=st.session_state.get("nama_override", {}),
                   master_nama_override=st.session_state.get("master_nama_override", {}), cache=c["mdm"],
@@ -3670,7 +3672,7 @@ def tampil_beranda(st):
     st.write("Aplikasi ini merapikan data outlet baru, lalu memasukkannya ke data master dengan aman.")
     with st.expander("Cara memakai (4 langkah)"):
         st.markdown(
-            "1. **Unggah** file Excel data outlet baru.\n"
+            "1. **Unggah** file Excel data outlet baru, atau ketik langsung lewat **Input manual** (untuk 1-2 outlet).\n"
             "2. **Tahap 1 - Periksa kerapian**: nama, kota, dan segmen dirapikan otomatis. Cek hanya baris yang diberi catatan.\n"
             "3. **Tahap 2 - Cocokkan dengan master**: putuskan outlet yang ternyata sudah ada (ID baru / gabung / hapus).\n"
             "4. **Simpan** ke master. Hasilnya bisa dilihat di menu *Riwayat & Unduh*.")
@@ -3688,8 +3690,142 @@ def tampil_beranda(st):
             page_inisialisasi(st)
 
 
+CARA_UPLOAD = "Upload file Excel"
+CARA_MANUAL = "Input manual (outlet baru SFA)"
+SHEET_MANUAL = "Input_Manual"
+
+
+def _cfg_cust(st, kolom_baru):
+    """Konfigurasi pencocokan CUST_ID; pencocokan kolom otomatis, notifikasi hanya bila nama kolom berbeda."""
+    kol_m = master_columns()
+    kb_map, km_map = {}, {}
+    for jenis in ("cust_id", "alamat", "distributor"):
+        km_map[jenis] = deteksi_kolom(pd.DataFrame(columns=kol_m), jenis)
+        kb_map[jenis], pesan = cocokkan_kolom(kolom_baru, jenis, km_map[jenis])
+        if pesan:
+            st.error(pesan)
+    return {
+        "kol_baru": kb_map, "kol_master": km_map,
+        "ambang_nama": 0.80, "ambang_alamat": 0.70, "lingkup_distributor": True, "min_tail": 3,
+        "distributor_khusus": ["KFTD", "AAM"],
+    }
+
+
+def _proses_cleansing(st, sh_baru, sheet_baru, cust_cfg, h, nama_file, last):
+    """Jalankan cleansing tahap 1 (dipakai oleh upload file maupun input manual). True bila berhasil."""
+    timpa, fallback = False, ""
+    try:
+        with st.spinner("Memproses cleansing..."):
+            ss = st.session_state
+            ss.pop("draft_info", None)
+            ss.pop("draft_dihapus", None)
+            c = cache_db(st)
+            murni = siapkan_murni(sh_baru, sheet_baru)
+            ss["info_bersih"] = murni.attrs.get("info_bersih", (0, 0, 0))
+            kb = (cust_cfg or {}).get("kol_baru") or {}
+            cl = clean_dataframe_baru(murni, c["pedoman"], c["kec"], kb.get("alamat"), c.get("riw"), c.get("cust_kota"))
+            kol_cl = {k: (kb.get(k) or deteksi_kolom(cl, k)) for k in ("alamat", "distributor", "cust_id", "channel")}
+            try:   # jumlah baris yang cust_id / tail-nya sudah ada di master (diputuskan di tahap 2)
+                n_cust = len(cocokkan_cust(cl, c["master"], cust_cfg, {}, cache=c["mdm"])["semua"]) if cust_cfg else 0
+            except Exception:
+                n_cust = 0
+            ss["run_args"] = dict(timpa=timpa, fallback=fallback, sheet_baru=sheet_baru,
+                                  sheet_match=None, cust_cfg=cust_cfg)
+            ss.pop("ganti_id", None)
+            ss.update(ganti_id_aktif=True)   # PERBARUI NAMA MASTER: ID_STR_OUTLET master mengikuti segmen/kota terbaru
+            ss.update(cl=cl, cl_ver=0, cl_run=ss.get("cl_run", 0) + 1, kol_cl=kol_cl, n_cust_cocok=n_cust, kec_ada=bool(c["kec"]), tahap=1, res=None, rv=None,
+                      pedoman=c["pedoman"], known=c["known"], fname=nama_file_master(),
+                      base_ver=last[0] if last else 0, hash=h, nama_file=nama_file, saved=False,
+                      batch_week=minggu_default(), sama_pilih=None, cust_pilih=None)
+            ss.pop("xlsx", None)
+        return True
+    except Exception as e:
+        st.error(f"Gagal: {e}")
+        return False
+
+
+def _input_upload(st, last):
+    f_baru = st.file_uploader("Upload data baru (.xlsx)", type=["xlsx"])
+    if not f_baru:
+        return
+    data = f_baru.getvalue()
+    h = hashlib.sha256(data).hexdigest()
+    if st.session_state.get("sh_hash") != h:
+        st.session_state["sh_baru"] = pd.read_excel(io.BytesIO(data), sheet_name=None)
+        st.session_state["sh_hash"] = h
+    sh_baru = st.session_state["sh_baru"]
+    daftar = list(sh_baru)
+    st.caption("Sheet di file: " + ", ".join(f"{k} ({len(v):,} baris)" for k, v in sh_baru.items()))
+    sheet_baru = st.selectbox(
+        "Pilih sheet data baru", daftar, index=daftar.index("Data_Baru") if "Data_Baru" in daftar else 0)
+    cust_cfg = _cfg_cust(st, sh_baru[sheet_baru].columns)
+    if st.button("Jalankan Cleansing Data", type="primary"):
+        _proses_cleansing(st, sh_baru, sheet_baru, cust_cfg, h, f_baru.name, last)
+
+
+def kolom_input_manual(kol_master):
+    """Kolom tabel input manual. Nama kolom mengikuti master bila ada, supaya tersimpan ke kolom yang benar."""
+    acuan = pd.DataFrame(columns=list(kol_master))
+    kol = {j: deteksi_kolom(acuan, j) or baku for j, baku in
+           (("distributor", "DISTRIBUTOR"), ("cust_id", "CUST_ID"), ("alamat", "ALAMAT"), ("channel", "CHANNEL_OUTLET"))}
+    daftar = [kol["distributor"], "KOCAB", "NACABDIST", "CABANG_DIST", kol["cust_id"], "PNAMLANG", kol["alamat"],
+              "KOTA", "SEGMENT", kol["channel"]]
+    daftar += [c for c in ALIAS_KOLOM_BARU.values() if c in kol_master]
+    return daftar, kol
+
+
+def rapikan_input_manual(df, kol_distributor):
+    """Buang spasi berlebih, kosongkan sel tanpa isi, buang baris yang kosong seluruhnya."""
+    d = df.copy()
+    for c in d.columns:
+        d[c] = pd.Series([_t(v).strip() or np.nan for v in d[c]], index=d.index, dtype=object)
+    d = d.dropna(how="all").reset_index(drop=True)
+    d[kol_distributor] = d[kol_distributor].map(lambda v: v.upper() if isinstance(v, str) else v)
+    return d
+
+
+def _input_manual(st, last):
+    """Ketik langsung 1-2 outlet baru tanpa membuat file Excel. Alur selanjutnya sama dengan upload file."""
+    ss = st.session_state
+    kolom, kol = kolom_input_manual(master_columns())
+    ver = ss.setdefault("manual_ver", 0)
+    st.caption("Satu baris = satu outlet. Wajib: **PNAMLANG** dan **KOTA**. Isi juga DISTRIBUTOR, CUST_ID, dan ALAMAT "
+               "agar outlet bisa dicocokkan dengan master. Tambah baris lewat baris kosong / tombol **+** di tabel.")
+    cfg = {c: st.column_config.TextColumn(c) for c in kolom}
+    cfg["PNAMLANG"] = st.column_config.TextColumn("PNAMLANG (nama outlet) *", width="medium")
+    cfg["KOTA"] = st.column_config.TextColumn("KOTA *")
+    cfg[kol["alamat"]] = st.column_config.TextColumn(kol["alamat"], width="large")
+    cfg["SEGMENT"] = st.column_config.SelectboxColumn("SEGMENT", options=SEGMENT_OPSI)
+    kosong = pd.DataFrame({c: pd.Series([None], dtype=object) for c in kolom})
+    # form: mengetik di tabel tidak memuat ulang halaman, dan sel terakhir ikut terbaca saat tombol ditekan
+    with st.form("form_manual", border=False):
+        isi = st.data_editor(kosong, num_rows="dynamic", hide_index=True, width="stretch",
+                             column_config=cfg, key=f"manual_{ver}")
+        c1, c2 = st.columns([3, 1])
+        jalankan = c1.form_submit_button("Jalankan Cleansing Data", type="primary")
+        hapus = c2.form_submit_button("Kosongkan tabel")
+    if hapus:
+        ss["manual_ver"] = ver + 1
+        _rerun(st)
+    if not jalankan:
+        return
+    d = rapikan_input_manual(isi, kol["distributor"])
+    if not len(d):
+        st.error("Tabel masih kosong. Isi minimal satu outlet.")
+        return
+    kurang = [f"baris {i + 1}: {', '.join(k for k in ('PNAMLANG', 'KOTA') if pd.isna(d.at[i, k]))}"
+              for i in d.index if pd.isna(d.at[i, "PNAMLANG"]) or pd.isna(d.at[i, "KOTA"])]
+    if kurang:
+        st.error("Kolom wajib belum diisi (" + "; ".join(kurang) + ").")
+        return
+    sh_baru = {SHEET_MANUAL: d}
+    h = hashlib.sha256(d.to_csv(index=False).encode()).hexdigest()
+    cust_cfg = _cfg_cust(st, d.columns)
+    _proses_cleansing(st, sh_baru, SHEET_MANUAL, cust_cfg, h, f"Input manual {now_wib():%Y-%m-%d %H:%M}", last)
+
+
 def page_update(st):
-    """Menu 1: beranda + alur Update Data Baru (unggah -> Tahap 1 -> Tahap 2 -> simpan)."""
+    """Menu 1: beranda + alur Update Data Baru (unggah / input manual -> Tahap 1 -> Tahap 2 -> simpan)."""
     tampil_beranda(st)
     st.divider()
     if st.session_state.get("draft_info"):
@@ -3705,62 +3841,11 @@ def page_update(st):
     if load_pedoman() is None:
         st.warning("Pedoman ID belum diunggah (buka Update Data Baru > Data pendukung > Pedoman penamaan ID). Tanpa pedoman, kota/segmen baru tidak bisa diberi ID.")
 
-    f_baru = st.file_uploader("Upload data baru (.xlsx)", type=["xlsx"])
-    timpa, fallback = False, ""
-
-    if f_baru:
-        data = f_baru.getvalue()
-        h = hashlib.sha256(data).hexdigest()
-        if st.session_state.get("sh_hash") != h:
-            st.session_state["sh_baru"] = pd.read_excel(io.BytesIO(data), sheet_name=None)
-            st.session_state["sh_hash"] = h
-        sh_baru = st.session_state["sh_baru"]
-        daftar = list(sh_baru)
-        st.caption("Sheet di file: " + ", ".join(f"{k} ({len(v):,} baris)" for k, v in sh_baru.items()))
-        sheet_baru = st.selectbox(
-            "Pilih sheet data baru", daftar, index=daftar.index("Data_Baru") if "Data_Baru" in daftar else 0)
-
-        # ---- pencocokan kolom otomatis: hanya notifikasi bila nama kolom berbeda ----
-        kol_m = master_columns()
-        kb_map, km_map = {}, {}
-        for jenis in ("cust_id", "alamat", "distributor"):
-            km_map[jenis] = deteksi_kolom(pd.DataFrame(columns=kol_m), jenis)
-            kb_map[jenis], pesan = cocokkan_kolom(sh_baru[sheet_baru].columns, jenis, km_map[jenis])
-            if pesan:
-                st.error(pesan)
-        cust_cfg = {
-            "kol_baru": kb_map, "kol_master": km_map,
-            "ambang_nama": 0.80, "ambang_alamat": 0.70, "lingkup_distributor": True, "min_tail": 3,
-            "distributor_khusus": ["KFTD", "AAM"],
-        }
-        if st.button("Jalankan Cleansing Data", type="primary"):
-            try:
-                with st.spinner("Memproses cleansing..."):
-                    ss = st.session_state
-                    ss.pop("draft_info", None)
-                    ss.pop("draft_dihapus", None)
-                    c = cache_db(st)
-                    murni = siapkan_murni(sh_baru, sheet_baru)
-                    ss["info_bersih"] = murni.attrs.get("info_bersih", (0, 0, 0))
-                    kb = (cust_cfg or {}).get("kol_baru") or {}
-                    cl = clean_dataframe_baru(murni, c["pedoman"], c["kec"], kb.get("alamat"), c.get("riw"), c.get("cust_kota"))
-                    kol_cl = {k: (kb.get(k) or deteksi_kolom(cl, k)) for k in ("alamat", "distributor", "cust_id", "channel")}
-                    try:   # jumlah baris yang cust_id / tail-nya sudah ada di master (diputuskan di tahap 2)
-                        n_cust = len(cocokkan_cust(cl, c["master"], cust_cfg, {}, cache=c["mdm"])["semua"]) if cust_cfg else 0
-                    except Exception:
-                        n_cust = 0
-                    ss["run_args"] = dict(timpa=timpa, fallback=fallback, sheet_baru=sheet_baru,
-                                          sheet_match=None, cust_cfg=cust_cfg)
-                    ss.pop("ganti_id", None)
-                    ss.update(ganti_id_aktif=True)   # PERBARUI NAMA MASTER: ID_STR_OUTLET master mengikuti segmen/kota terbaru
-                    ss.update(cl=cl, cl_ver=0, cl_run=ss.get("cl_run", 0) + 1, kol_cl=kol_cl, n_cust_cocok=n_cust, kec_ada=bool(c["kec"]), tahap=1, res=None, rv=None,
-                              pedoman=c["pedoman"], known=c["known"], fname=nama_file_master(),
-                              base_ver=last[0] if last else 0, hash=h, nama_file=f_baru.name, saved=False,
-                              batch_week=minggu_default(), sama_pilih=None, cust_pilih=None)
-                    ss.pop("xlsx", None)
-            except Exception as e:
-                st.error(f"Gagal: {e}")
-                return
+    cara = st.radio("Cara memasukkan data", [CARA_UPLOAD, CARA_MANUAL], horizontal=True, key="cara_input")
+    if cara == CARA_MANUAL:
+        _input_manual(st, last)
+    else:
+        _input_upload(st, last)
 
     def _isi():
         tahap = st.session_state.get("tahap")
